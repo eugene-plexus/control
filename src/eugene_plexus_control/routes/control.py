@@ -42,7 +42,7 @@ from ..dependencies import (
     verify_with_view,
     via_public_sites,
 )
-from ..replication import FollowerStatus
+from ..replication import SNAPSHOT_SIGNATURE_HEADER, FollowerStatus, sign_snapshot
 from ..state_machine import AlreadyActive, StateMachine
 
 log = logging.getLogger(__name__)
@@ -185,7 +185,11 @@ async def read_snapshot(
     machine: StateMachine = request.app.state.machine
     document = machine.canonical()
     _heard_from_standby(request, claims, machine.state.index)
-    return Response(content=document, media_type="application/json")
+    headers: dict[str, str] = {}
+    control_private_key = request.app.state.auth_state.control_private_key
+    if control_private_key is not None:
+        headers[SNAPSHOT_SIGNATURE_HEADER] = sign_snapshot(control_private_key, document)
+    return Response(content=document, media_type="application/json", headers=headers)
 
 
 @router.post(

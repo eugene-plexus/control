@@ -36,20 +36,22 @@ state, opened here only to post.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+import httpcore
 import httpx
 
-from . import _private_files, security
-from ._http import egress_client, internal_client, is_internal, machine_named
+from . import _private_files, egress_guard, security
+from ._http import internal_client, ssl_context
 
 log = logging.getLogger(__name__)
 
@@ -138,6 +140,7 @@ def settings_view(alerting: dict[str, Any] | None) -> dict[str, Any]:
         "webhook": {
             "configured": configured,
             "host": (alerting or {}).get("webhookHost") if configured else None,
+            "allowLanWebhooks": bool((alerting or {}).get("allowLanWebhooks", False)),
         },
         "defaults": alerting is None,
     }
@@ -189,9 +192,40 @@ def check_update(rules: list[dict[str, Any]], slos: list[dict[str, Any]]) -> str
     return None
 
 
-def check_webhook_url(url: str) -> str | None:
-    """Why `url` cannot be the webhook, or None. Read as the client will read it
-    (`httpx.URL`), so an address saved is one a post can be made to."""
+_WEBHOOK_PURPOSE = "an alert webhook"
+_WEBHOOK_NETWORK_SETTING = "the owner's Allow LAN webhooks setting"
+
+
+def known_eugene_ports(state: Any = None) -> frozenset[int]:
+    """Eugene's default ports plus any custom machine or component port in `state`."""
+    ports = set(egress_guard.EUGENE_DEFAULT_PORTS)
+    if state is None:
+        return frozenset(ports)
+    for node in getattr(state, "nodes", {}).values():
+        for raw in (getattr(node, "url", None), getattr(node, "machineUrl", None)):
+            if not raw:
+                continue
+            try:
+                port = httpx.URL(str(raw)).port
+            except (httpx.InvalidURL, ValueError, TypeError):
+                port = None
+            if port is not None:
+                ports.add(port)
+    for component in getattr(state, "components", {}).values():
+        raw = getattr(component, "url", None)
+        if not raw:
+            continue
+        try:
+            port = httpx.URL(str(raw)).port
+        except (httpx.InvalidURL, ValueError, TypeError):
+            port = None
+        if port is not None:
+            ports.add(port)
+    return frozenset(ports)
+
+
+def _parse_webhook_url(url: str) -> tuple[httpx.URL, int] | str:
+    """Parse `url` as httpx will, returning `(parsed, effective_port)` or an error string."""
     if any(ord(c) < 0x21 for c in url):
         return "The webhook address has a space or a control character in it."
     try:
@@ -203,7 +237,58 @@ def check_webhook_url(url: str) -> str | None:
         return "The webhook must be an http:// or https:// address."
     if port is not None and not 0 < port < 65536:
         return "The webhook address has a port out of range."
-    return None
+    effective_port = port if port is not None else (443 if parsed.scheme == "https" else 80)
+    return parsed, effective_port
+
+
+def _check_webhook_target(
+    parsed: httpx.URL,
+    effective_port: int,
+    *,
+    allow_lan: bool,
+    blocked_ports: Collection[int],
+) -> str | None:
+    """Early SSRF check on literal IP hosts and `localhost` (TD-1, TD-CALL-1)."""
+    host = parsed.host.strip("[]").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return (
+            f"{parsed.host} is this machine's loopback, and {_WEBHOOK_PURPOSE} "
+            "is never reached there"
+        )
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    return egress_guard.refusal(
+        address,
+        "network" if allow_lan else "internet",
+        parsed.scheme,
+        port=effective_port,
+        blocked_ports=blocked_ports,
+        allow_public_http=True,
+        purpose=_WEBHOOK_PURPOSE,
+        network_setting=_WEBHOOK_NETWORK_SETTING,
+    )
+
+
+def check_webhook_url(
+    url: str,
+    *,
+    allow_lan: bool = False,
+    blocked_ports: Collection[int] = egress_guard.EUGENE_DEFAULT_PORTS,
+) -> str | None:
+    """Why `url` cannot be the webhook, or None. Read as the client will read it
+    (`httpx.URL`), so an address saved is one a post can be made to.
+
+    Literal IP addresses and `localhost` are checked immediately; hostnames
+    that resolve to disallowed addresses are also refused at connect time by
+    `egress_guard.GuardedBackend` so DNS rebinding cannot bypass this."""
+    parsed = _parse_webhook_url(url)
+    if isinstance(parsed, str):
+        return parsed
+    return _check_webhook_target(
+        parsed[0], parsed[1], allow_lan=allow_lan, blocked_ports=blocked_ports
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -671,6 +756,9 @@ def webhook_post(alert: dict[str, Any], *, state: str, console: str | None) -> d
 
 
 def _cause(exc: BaseException) -> str:
+    refused = egress_guard.refused_reason(exc)
+    if refused is not None:
+        return refused
     if isinstance(exc, httpx.InvalidURL):
         return "the address is not a valid URL"
     if isinstance(exc, httpx.HTTPStatusError):
@@ -733,37 +821,86 @@ def _install_address_filter() -> None:
 class WebhookSender:
     """Posts to the webhook, three tries each, and remembers how it went.
 
-    Two clients for the life of the root, chosen per address: a webhook on
-    this LAN (Home Assistant) goes direct, one on the internet (Slack) goes
-    through the person's proxy, as every other egress does."""
+    Every webhook connection goes through `egress_guard.GuardedBackend` so DNS
+    rebinding, loopback, cloud metadata, Eugene ports, and (by default) private
+    LAN addresses are refused before a packet leaves. One guarded client is
+    kept per `(allow_lan, scheme)`, never routed through `MachineTransport`."""
 
     def __init__(
         self,
         *,
         internal: httpx.AsyncClient | None = None,
         egress: httpx.AsyncClient | None = None,
+        resolver: egress_guard.Resolver | None = None,
+        inner_backend: httpcore.AsyncNetworkBackend | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._internal = internal
         self._egress = egress
+        self._resolver = resolver
+        self._inner_backend = inner_backend
+        self._clients: dict[tuple[bool, str], tuple[frozenset[int], httpx.AsyncClient]] = {}
         self._sleep = sleep
         self.last_attempt: str | None = None
         self.last_success: str | None = None
         self.last_error: str | None = None
 
-    def _client(self, url: str) -> httpx.AsyncClient:
-        if is_internal(url) or machine_named(url):
-            if self._internal is None:
-                self._internal = internal_client()
-            return self._internal
-        if self._egress is None:
-            self._egress = egress_client()
-        return self._egress
+    def _build_guarded_client(
+        self, *, allow_lan: bool, scheme: str, blocked_ports: frozenset[int]
+    ) -> httpx.AsyncClient:
+        backend = egress_guard.GuardedBackend(
+            "network" if allow_lan else "internet",
+            scheme,
+            resolver=self._resolver,
+            inner=self._inner_backend,
+            blocked_ports=blocked_ports,
+            allow_public_http=True,
+            purpose=_WEBHOOK_PURPOSE,
+            network_setting=_WEBHOOK_NETWORK_SETTING,
+        )
+        context = ssl_context()
+        transport = httpx.AsyncHTTPTransport(verify=context, trust_env=False)
+        transport._pool = httpcore.AsyncConnectionPool(
+            ssl_context=context,
+            network_backend=backend,
+            keepalive_expiry=1.5,
+        )
+        return httpx.AsyncClient(
+            transport=transport,
+            trust_env=False,
+            follow_redirects=False,
+        )
+
+    async def _get_client(
+        self, scheme: str, *, allow_lan: bool, blocked_ports: frozenset[int]
+    ) -> httpx.AsyncClient:
+        if self._internal is not None or self._egress is not None:
+            client = self._internal if allow_lan and self._internal is not None else self._egress
+            return client if client is not None else self._internal  # type: ignore[return-value]
+        key = (allow_lan, scheme)
+        cached = self._clients.get(key)
+        if cached is not None:
+            ports, client = cached
+            if ports == blocked_ports and not client.is_closed:
+                return client
+            await client.aclose()
+        client = self._build_guarded_client(
+            allow_lan=allow_lan, scheme=scheme, blocked_ports=blocked_ports
+        )
+        self._clients[key] = (blocked_ports, client)
+        return client
 
     async def aclose(self) -> None:
-        for client in (self._internal, self._egress):
-            if client is not None:
+        seen: set[int] = set()
+        for client in (
+            self._internal,
+            self._egress,
+            *(c for _, c in self._clients.values()),
+        ):
+            if client is not None and id(client) not in seen:
+                seen.add(id(client))
                 await client.aclose()
+        self._clients.clear()
 
     def status(self, configured: bool) -> dict[str, Any]:
         if not configured:
@@ -775,25 +912,45 @@ class WebhookSender:
             "lastError": self.last_error,
         }
 
-    async def post(self, url: str, body: dict[str, Any], *, tries: int = WEBHOOK_TRIES) -> bool:
+    async def post(
+        self,
+        url: str,
+        body: dict[str, Any],
+        *,
+        tries: int = WEBHOOK_TRIES,
+        allow_lan: bool = False,
+        blocked_ports: Collection[int] = egress_guard.EUGENE_DEFAULT_PORTS,
+    ) -> bool:
         """POST `body` as JSON: no Eugene credential, no redirect followed (a
-        redirect is a failure, named), and the address in no log."""
+        redirect is a failure, named), egress-guarded, and the address in no log."""
         _install_address_filter()
         ADDRESS_FILTER.remember(url)
-        if check_webhook_url(url) is not None:
+        parsed = _parse_webhook_url(url)
+        if isinstance(parsed, str):
             self.last_attempt = _iso(datetime.now(UTC))
             self.last_error = "the address is not a valid URL"
             return False
+        ports = frozenset(blocked_ports)
+        refused = _check_webhook_target(
+            parsed[0], parsed[1], allow_lan=allow_lan, blocked_ports=ports
+        )
+        if refused is not None:
+            self.last_attempt = _iso(datetime.now(UTC))
+            self.last_error = refused
+            return False
+        client = await self._get_client(parsed[0].scheme, allow_lan=allow_lan, blocked_ports=ports)
         cause = "not sent"
         for attempt in range(tries):
             self.last_attempt = _iso(datetime.now(UTC))
             try:
-                response = await self._client(url).post(
+                response = await client.post(
                     url, json=body, timeout=WEBHOOK_TIMEOUT_SECONDS, follow_redirects=False
                 )
                 response.raise_for_status()
             except (httpx.HTTPError, httpx.InvalidURL, ValueError, TypeError) as exc:
                 cause = _cause(exc)
+                if egress_guard.refused_reason(exc) is not None:
+                    break
                 if attempt + 1 < tries:
                     await self._sleep(2.0**attempt)
                 continue
@@ -1150,13 +1307,25 @@ class AlertService:
             self._deliver(url, changed)
         return changed
 
+    def _allow_lan(self) -> bool:
+        alerting = self.app.state.machine.state.alerting or {}
+        return bool(alerting.get("allowLanWebhooks", False))
+
+    def _blocked_ports(self) -> frozenset[int]:
+        return known_eugene_ports(self.app.state.machine.state)
+
     def _deliver(self, url: str, changed: list[dict[str, Any]]) -> None:
         console = self._console()
+        allow_lan = self._allow_lan()
+        blocked_ports = self._blocked_ports()
 
         async def send() -> None:
             for alert in changed:
                 await self.sender.post(
-                    url, webhook_post(alert, state=alert["state"], console=console)
+                    url,
+                    webhook_post(alert, state=alert["state"], console=console),
+                    allow_lan=allow_lan,
+                    blocked_ports=blocked_ports,
                 )
 
         task = asyncio.create_task(send(), name="control-alert-webhook")
@@ -1169,7 +1338,11 @@ class AlertService:
             raise LookupError("no webhook is set")
         alert = {"message": "Eugene can post alerts here.", "link": "/alerts", "ruleId": "test"}
         await self.sender.post(
-            url, webhook_post(alert, state="test", console=self._console()), tries=1
+            url,
+            webhook_post(alert, state="test", console=self._console()),
+            tries=1,
+            allow_lan=self._allow_lan(),
+            blocked_ports=self._blocked_ports(),
         )
         return self.sender.status(True)
 
@@ -1208,6 +1381,7 @@ __all__ = [
     "check_webhook_url",
     "conditions",
     "effective",
+    "known_eugene_ports",
     "settings_view",
     "slo_statuses",
     "webhook_host",

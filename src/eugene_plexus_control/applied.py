@@ -1624,7 +1624,7 @@ def _apply_retire_oidc_keys(
 
 
 def _apply_set_alerting(state: AppliedState, payload: dict[str, Any], index: int) -> AppliedState:
-    """Replace the alert rules and SLO targets, and the sealed webhook (row 38).
+    """Replace the alert rules and SLO targets, and the sealed webhook (row 38, TD-CALL-1).
     The writer validated them against `AlertingUpdate`; this keeps the shape."""
     rules, slos = payload.get("rules"), payload.get("slos")
     if not isinstance(rules, list) or not all(isinstance(r, dict) for r in rules):
@@ -1633,6 +1633,14 @@ def _apply_set_alerting(state: AppliedState, payload: dict[str, Any], index: int
         raise ApplyError(f"entry {index}: setAlerting needs a list of SLO targets")
     sealed = _optional_str(payload, "sealedWebhookUrl")
     host = _optional_str(payload, "webhookHost")
+    raw_allow_lan = payload.get("allowLanWebhooks")
+    if raw_allow_lan is not None and not isinstance(raw_allow_lan, bool):
+        raise ApplyError(f"entry {index}: setAlerting allowLanWebhooks must be true or false")
+    allow_lan = (
+        bool(raw_allow_lan)
+        if raw_allow_lan is not None
+        else bool((state.alerting or {}).get("allowLanWebhooks", False))
+    )
     return replace(
         state,
         alerting={
@@ -1640,6 +1648,7 @@ def _apply_set_alerting(state: AppliedState, payload: dict[str, Any], index: int
             "slos": [dict(s) for s in slos],
             "sealedWebhookUrl": sealed,
             "webhookHost": host if sealed else None,
+            "allowLanWebhooks": allow_lan,
         },
     )
 
@@ -2002,6 +2011,7 @@ def _alerting_canonical(alerting: dict[str, Any] | None) -> dict[str, Any] | Non
         "slos": [dict(s) for s in alerting.get("slos") or []],
         "sealedWebhookUrl": alerting.get("sealedWebhookUrl"),
         "webhookHost": alerting.get("webhookHost"),
+        "allowLanWebhooks": bool(alerting.get("allowLanWebhooks", False)),
     }
 
 

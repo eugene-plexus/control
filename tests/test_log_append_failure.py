@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from eugene_plexus_control import _private_files, log_store
+from eugene_plexus_control import log_store
 from eugene_plexus_control.applied import OP_PATCH_CONFIG
 from eugene_plexus_control.log_store import LogStore
 
@@ -26,7 +26,7 @@ def test_failed_append_rolls_back_before_another_append(
     index = machine.state.index
     path = tmp_path / "log.jsonl"
     clean = path.read_bytes() if path.exists() else b""
-    real_open = _private_files.open_private_append
+    real_open = log_store.open_private_append
 
     class BrokenWriter:
         def __init__(self, handle: Any) -> None:
@@ -65,7 +65,7 @@ def test_failed_append_rolls_back_before_another_append(
         real_fsync(fd)
 
     with monkeypatch.context() as fault:
-        fault.setattr(_private_files, "open_private_append", broken_open)
+        fault.setattr(log_store, "open_private_append", broken_open)
         if failure == "fsync":
             fault.setattr(log_store.os, "fsync", fail_once)
         with pytest.raises(OSError, match="injected"):

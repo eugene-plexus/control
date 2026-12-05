@@ -171,12 +171,19 @@ async def set_alerting(request: Request, body: dict[str, Any]) -> AlertingSettin
         )
     held = machine.state.alerting or {}
     sealed, host = held.get("sealedWebhookUrl"), held.get("webhookHost")
+    allow_lan = bool(held.get("allowLanWebhooks", False))
+    if "allowLanWebhooks" in update.model_fields_set and update.allowLanWebhooks is not None:
+        allow_lan = bool(update.allowLanWebhooks)
     if "webhookUrl" in update.model_fields_set:
         url = (update.webhookUrl or "").strip()
         if not url:
             sealed = host = None
         else:
-            bad = alerts.check_webhook_url(url)
+            bad = alerts.check_webhook_url(
+                url,
+                allow_lan=allow_lan,
+                blocked_ports=alerts.known_eugene_ports(machine.state),
+            )
             if bad is not None:
                 raise problem(status.HTTP_400_BAD_REQUEST, "Alert settings refused", bad)
             sealed = security.seal_b64(url.encode("utf-8"), master)
@@ -184,7 +191,13 @@ async def set_alerting(request: Request, body: dict[str, Any]) -> AlertingSettin
     try:
         machine.append(
             OP_SET_ALERTING,
-            {"rules": rules, "slos": slos, "sealedWebhookUrl": sealed, "webhookHost": host},
+            {
+                "rules": rules,
+                "slos": slos,
+                "sealedWebhookUrl": sealed,
+                "webhookHost": host,
+                "allowLanWebhooks": allow_lan,
+            },
             sealed_under=generation,
         )
     except NotActive as exc:

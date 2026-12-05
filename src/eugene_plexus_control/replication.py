@@ -35,7 +35,9 @@ split-brain.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import hashlib
 import inspect
 import logging
 import time
@@ -47,7 +49,7 @@ from typing import Any
 import httpx
 
 from . import __version__, tokens
-from ._http import internal_client
+from ._http import _is_loopback, internal_client, machine_route
 from .applied import LOG_VERSION, OP_CHANGE_PASSPHRASE, ApplyError
 from .state_machine import StateMachine
 
@@ -76,6 +78,59 @@ VERSION_HEADER = "Eugene-Plexus-Version"
 COPY_DIGEST_HEADER = "Eugene-Plexus-Copy-Digest"
 #: Row 5: the log version this standby applies (`applied.LOG_VERSION`).
 LOG_VERSION_HEADER = "Eugene-Plexus-Log-Version"
+#: control#11: detached Ed25519 signature over the canonical snapshot bytes,
+#: signed by the active root's identity key (`controlPublicKey`).
+SNAPSHOT_SIGNATURE_HEADER = "Eugene-Plexus-Snapshot-Signature"
+_SNAPSHOT_SIGNATURE_DOMAIN = b"eugene-plexus-snapshot-v1\n"
+
+
+def _snapshot_digest(document: bytes) -> bytes:
+    return _SNAPSHOT_SIGNATURE_DOMAIN + hashlib.sha256(document).digest()
+
+
+def sign_snapshot(control_private_key: str, document: bytes) -> str:
+    """Detached Ed25519 signature over canonical snapshot bytes, base64."""
+    private = tokens.load_private(control_private_key)
+    return base64.b64encode(private.sign(_snapshot_digest(document))).decode("ascii")
+
+
+def verify_snapshot_signature(control_public_key: str, document: bytes, signature: str) -> bool:
+    """True iff `signature` is a valid Ed25519 signature by `control_public_key`
+    over `document`."""
+    try:
+        raw_sig = base64.b64decode(signature.strip(), validate=True)
+        public = tokens.load_public(control_public_key)
+        public.verify(raw_sig, _snapshot_digest(document))
+    except Exception:
+        return False
+    return True
+
+
+def _transport_is_authenticated(url: str) -> bool:
+    """Whether `url` reaches the active root over TLS (HTTPS or a pinned
+    machine-port route) or local loopback (control#11)."""
+    try:
+        parsed = httpx.URL(url)
+    except (httpx.InvalidURL, ValueError, TypeError):
+        return False
+    if parsed.scheme == "https":
+        return True
+    if parsed.scheme != "http":
+        return False
+    if _is_loopback(parsed.host):
+        return True
+    return machine_route(url) is not None
+
+
+def _require_authenticated_transport(url: str) -> None:
+    """Refuse plain-HTTP replication to a non-loopback host without pinned TLS."""
+    if _transport_is_authenticated(url):
+        return
+    raise ReplicationRefused(
+        f"refusing plain-HTTP replication from non-loopback address {url} without "
+        "pinned TLS: use an https:// active URL or pin the active root's machine "
+        "port in this machine's table"
+    )
 
 
 class ReplicationRefused(Exception):
@@ -423,6 +478,7 @@ class Follower:
 
     async def _get_page(self, url: str, after: int) -> tuple[dict[str, Any], str | None]:
         """A log page, and the root's version from its header."""
+        _require_authenticated_transport(url)
         _, own = self._machine.applied_digest()
         response = await self._client.get(
             f"{url.rstrip('/')}/v1/control/log",
@@ -461,6 +517,7 @@ class Follower:
         if not self._snapshot_due():
             return False
         try:
+            _require_authenticated_transport(url)
             response = await self._client.get(
                 f"{url.rstrip('/')}/v1/control/snapshot",
                 headers=await self._headers(),
@@ -468,9 +525,26 @@ class Follower:
             )
             _refused(response, "snapshot read")
             response.raise_for_status()
+            raw_bytes = response.content
             document = response.json()
             if not isinstance(document, dict):
                 raise ValueError("malformed snapshot")
+            signature = response.headers.get(SNAPSHOT_SIGNATURE_HEADER)
+            if signature is not None:
+                held_key = self._machine.state.identity.controlPublicKey
+                doc_key = (
+                    document.get("controlPublicKey")
+                    if isinstance(document.get("controlPublicKey"), str)
+                    else None
+                )
+                expected_key = held_key or doc_key
+                if expected_key is None or not verify_snapshot_signature(
+                    expected_key, raw_bytes, signature
+                ):
+                    raise ApplyError(
+                        "refusing snapshot: signature did not verify against this install's "
+                        "identity key"
+                    )
             offered = document.get("salt")
             if isinstance(offered, str) and offered != self._machine.state.identity.salt:
                 self._before_change(self._machine.state.identity.salt)

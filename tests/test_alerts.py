@@ -226,7 +226,11 @@ def test_the_owner_sets_rules_and_the_webhook_is_never_shown_back(
     }
     saved = c.put("/v1/alerting", json=body)
     assert saved.status_code == 200, saved.text
-    assert saved.json()["webhook"] == {"configured": True, "host": "hooks.slack.com"}
+    assert saved.json()["webhook"] == {
+        "configured": True,
+        "host": "hooks.slack.com",
+        "allowLanWebhooks": False,
+    }
     assert saved.json()["defaults"] is False
     assert secret not in saved.text and secret not in c.get("/v1/alerting").text
     machine = c.app.state.machine  # type: ignore[attr-defined]
@@ -236,7 +240,11 @@ def test_the_owner_sets_rules_and_the_webhook_is_never_shown_back(
     kept = c.put("/v1/alerting", json={"rules": body["rules"], "slos": []})
     assert kept.json()["webhook"]["configured"] is True
     gone = c.put("/v1/alerting", json={"rules": body["rules"], "slos": [], "webhookUrl": None})
-    assert gone.json()["webhook"] == {"configured": False, "host": None}
+    assert gone.json()["webhook"] == {
+        "configured": False,
+        "host": None,
+        "allowLanWebhooks": False,
+    }
 
 
 @pytest.mark.parametrize(
@@ -481,9 +489,18 @@ def test_a_post_to_an_address_httpx_cannot_read_names_it() -> None:
 def test_the_test_route_never_answers_500(active_client: TestClient) -> None:
     c = active_client
     assert c.post("/v1/alerting/test").status_code == 409, "no webhook set"
+    # Loopback is refused at save time (TD-1); an unreachable external name is
+    # accepted and reported as failing on test without raising 500.
     assert (
         c.put(
             "/v1/alerting", json={"rules": [], "slos": [], "webhookUrl": "http://127.0.0.1:1/x"}
+        ).status_code
+        == 400
+    )
+    assert (
+        c.put(
+            "/v1/alerting",
+            json={"rules": [], "slos": [], "webhookUrl": "https://webhook.invalid/x"},
         ).status_code
         == 200
     )
@@ -605,3 +622,245 @@ def test_the_gateway_read_is_the_one_the_proxy_picks(active_client: TestClient) 
     finally:
         app.state.nodes_client = real  # type: ignore[attr-defined]
         app.state.node_name = own  # type: ignore[attr-defined]
+
+
+# --------------------------------------------------------------------- #
+# TD-1 + TD-CALL-1: egress guard & allowLanWebhooks
+# --------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("url", "words"),
+    [
+        ("http://127.0.0.1:8080/hook", "loopback"),
+        ("http://[::1]:8080/hook", "loopback"),
+        ("http://localhost:8080/hook", "loopback"),
+        ("http://169.254.169.254/latest/meta-data/", "cloud metadata"),
+        ("http://100.100.100.200/latest/meta-data/", "cloud metadata"),
+        ("http://[::ffff:127.0.0.1]:8123/hook", "loopback"),
+        ("http://192.168.1.50:8079/v1/node", "reserved eugene plexus port"),
+        ("http://10.0.0.5:8083/v1/control/status", "reserved eugene plexus port"),
+    ],
+)
+def test_always_blocked_webhook_targets_are_refused_even_with_allow_lan(
+    active_client: TestClient, url: str, words: str
+) -> None:
+    """Loopback, cloud metadata, and Eugene ports stay blocked even when
+    allowLanWebhooks=True."""
+    for allow_lan in (False, True):
+        res = active_client.put(
+            "/v1/alerting",
+            json={"rules": [], "slos": [], "webhookUrl": url, "allowLanWebhooks": allow_lan},
+        )
+        assert res.status_code == 400, (url, allow_lan, res.text)
+        assert words in res.json()["detail"]["detail"].lower()
+
+
+def test_allow_lan_webhooks_gates_rfc1918_and_persists(active_client: TestClient) -> None:
+    c = active_client
+    lan_url = "http://192.168.1.50:8123/api/webhook/eugene"
+
+    # Refused by default (allowLanWebhooks=False).
+    refused = c.put("/v1/alerting", json={"rules": [], "slos": [], "webhookUrl": lan_url})
+    assert refused.status_code == 400, refused.text
+    assert "private network" in refused.json()["detail"]["detail"].lower()
+
+    # Allowed when allowLanWebhooks=True.
+    allowed = c.put(
+        "/v1/alerting",
+        json={"rules": [], "slos": [], "webhookUrl": lan_url, "allowLanWebhooks": True},
+    )
+    assert allowed.status_code == 200, allowed.text
+    assert allowed.json()["webhook"] == {
+        "configured": True,
+        "host": "192.168.1.50",
+        "allowLanWebhooks": True,
+    }
+
+    # Absent in a subsequent update keeps allowLanWebhooks=True.
+    kept = c.put("/v1/alerting", json={"rules": [], "slos": []})
+    assert kept.status_code == 200, kept.text
+    assert kept.json()["webhook"]["allowLanWebhooks"] is True
+
+    # Older snapshot without allowLanWebhooks defaults to False on replay.
+    from eugene_plexus_control.applied import from_canonical, to_canonical
+
+    snap = to_canonical(c.app.state.machine.state)  # type: ignore[attr-defined]
+    assert snap["alerting"]["allowLanWebhooks"] is True
+    snap_old = {
+        **snap,
+        "alerting": {k: v for k, v in snap["alerting"].items() if k != "allowLanWebhooks"},
+    }
+    assert from_canonical(snap_old).alerting["allowLanWebhooks"] is False  # type: ignore[index]
+
+    # Turning allowLanWebhooks back to False refuses the stored LAN webhook at test time.
+    disabled = c.put("/v1/alerting", json={"rules": [], "slos": [], "allowLanWebhooks": False})
+    assert disabled.status_code == 200, disabled.text
+    assert disabled.json()["webhook"]["allowLanWebhooks"] is False
+    tested = c.post("/v1/alerting/test")
+    assert tested.status_code == 200, tested.text
+    assert tested.json()["state"] == "failing"
+    assert "private network" in tested.json()["lastError"].lower()
+
+
+def test_custom_enrolled_node_port_is_blocked_on_lan_webhooks(active_client: TestClient) -> None:
+    """Any known machine or component port in the install is blocked alongside
+    the default Eugene ports."""
+    from .conftest import enroll
+
+    enroll(active_client, "custom-node", url="http://192.168.1.60:9079")
+    res = active_client.put(
+        "/v1/alerting",
+        json={
+            "rules": [],
+            "slos": [],
+            "webhookUrl": "http://192.168.1.60:9079/v1/node",
+            "allowLanWebhooks": True,
+        },
+    )
+    assert res.status_code == 400, res.text
+    assert "reserved eugene plexus port" in res.json()["detail"]["detail"].lower()
+
+
+async def test_webhook_sender_blocks_dns_rebinding_and_connects_to_checked_ip() -> None:
+    """GuardedBackend resolves once, checks every returned IP, and connects to
+    the checked IP literal — never re-resolving and never touching inner
+    connect_tcp when any resolved IP is disallowed."""
+    import ipaddress
+
+    import httpcore
+
+    from eugene_plexus_control._machine_transport import MachineTransport
+
+    dialed: list[tuple[str, int]] = []
+
+    class _FakeStream(httpcore.AsyncNetworkStream):
+        def __init__(self) -> None:
+            self._sent = False
+
+        async def read(
+            self,
+            max_bytes: int,
+            timeout: float | None = None,  # noqa: ASYNC109
+        ) -> bytes:
+            if self._sent:
+                return b""
+            self._sent = True
+            return b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok"
+
+        async def write(
+            self,
+            buffer: bytes,
+            timeout: float | None = None,  # noqa: ASYNC109
+        ) -> None:
+            return None
+
+        async def aclose(self) -> None:
+            return None
+
+        async def start_tls(self, *args: Any, **kwargs: Any) -> httpcore.AsyncNetworkStream:
+            return self
+
+        def get_extra_info(self, info: str) -> Any:
+            return None
+
+    class _RecordingBackend(httpcore.AsyncNetworkBackend):
+        async def connect_tcp(
+            self,
+            host: str,
+            port: int,
+            timeout: float | None = None,  # noqa: ASYNC109
+            local_address: str | None = None,
+            socket_options: Any = None,
+        ) -> httpcore.AsyncNetworkStream:
+            dialed.append((host, port))
+            return _FakeStream()
+
+        async def connect_unix_socket(
+            self,
+            path: str,
+            timeout: float | None = None,  # noqa: ASYNC109
+            socket_options: Any = None,
+        ) -> httpcore.AsyncNetworkStream:
+            raise AssertionError("unix socket must not be used")
+
+        async def sleep(self, seconds: float) -> None:
+            return None
+
+    async def no_wait(_: float) -> None:
+        return None
+
+    # 1. Hostname resolving to loopback / metadata / mixed [public, loopback] / LAN (when off) / Eugene port:
+    #    refused before connect_tcp is ever invoked.
+    cases: list[tuple[str, bool, list[str], str]] = [
+        ("http://rebind.example/hook", False, ["127.0.0.1"], "loopback"),
+        ("http://rebind.example/hook", True, ["127.0.0.1"], "loopback"),
+        ("http://rebind.example/hook", True, ["169.254.169.254"], "cloud metadata"),
+        ("http://rebind.example/hook", False, ["93.184.216.34", "127.0.0.1"], "loopback"),
+        ("http://ha.lan:8123/hook", False, ["192.168.1.50"], "private network"),
+        ("http://ha.lan:8079/hook", True, ["192.168.1.50"], "reserved eugene plexus port"),
+    ]
+    for url, allow_lan, ips, expected in cases:
+        dialed.clear()
+
+        async def _resolve(_host: str, _port: int, _ips: list[str] = ips) -> list[Any]:
+            return [ipaddress.ip_address(ip) for ip in _ips]
+
+        sender = WebhookSender(resolver=_resolve, inner_backend=_RecordingBackend(), sleep=no_wait)
+        try:
+            ok = await sender.post(url, {"text": "hi"}, tries=3, allow_lan=allow_lan)
+            assert ok is False, (url, allow_lan, ips)
+            assert dialed == [], f"connect_tcp must not be called for refused target {(url, ips)}"
+            assert expected in (sender.last_error or "").lower()
+            # Guarded client is never wrapped in MachineTransport.
+            for _, client in sender._clients.values():
+                assert not isinstance(client._transport, MachineTransport)
+        finally:
+            await sender.aclose()
+
+    # 2. DNS rebinding flip: first lookup returns public IP (allowed); even if
+    #    a second lookup would return 127.0.0.1, connect_tcp receives the checked
+    #    IP literal directly and the resolver is called once for that connection.
+    answers = iter([[ipaddress.ip_address("93.184.216.34")], [ipaddress.ip_address("127.0.0.1")]])
+    resolve_calls = 0
+
+    async def _rebind(_host: str, _port: int) -> list[Any]:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return next(answers)
+
+    dialed.clear()
+    sender = WebhookSender(resolver=_rebind, inner_backend=_RecordingBackend(), sleep=no_wait)
+    try:
+        assert await sender.post("http://flip.example/hook", {"text": "hi"}, tries=1) is True
+        assert resolve_calls == 1
+        assert dialed == [("93.184.216.34", 80)]
+    finally:
+        await sender.aclose()
+
+    # 3. Private LAN hostname with allow_lan=True succeeds on non-Eugene port,
+    #    and reuses the same guarded client across calls.
+    dialed.clear()
+
+    async def _lan(_host: str, _port: int) -> list[Any]:
+        return [ipaddress.ip_address("192.168.1.50")]
+
+    sender = WebhookSender(resolver=_lan, inner_backend=_RecordingBackend(), sleep=no_wait)
+    try:
+        assert (
+            await sender.post(
+                "http://ha.lan:8123/api/webhook/eugene", {"text": "hi"}, tries=1, allow_lan=True
+            )
+            is True
+        )
+        first_client = sender._clients[(True, "http")][1]
+        assert (
+            await sender.post(
+                "http://ha.lan:8123/api/webhook/eugene", {"text": "hi2"}, tries=1, allow_lan=True
+            )
+            is True
+        )
+        assert sender._clients[(True, "http")][1] is first_client
+        assert dialed == [("192.168.1.50", 8123), ("192.168.1.50", 8123)]
+    finally:
+        await sender.aclose()

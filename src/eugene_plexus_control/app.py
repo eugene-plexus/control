@@ -725,4 +725,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.add_exception_handler(SealedUnderOldKey, _sealed_under_old_key)
 
+    # TD-4: bound every HTTP request body before parsing, including chunked
+    # transfers; auth and OIDC endpoints take a tighter 64 KiB cap.
+    from .body_limit import MAX_BODY_BYTES, InferenceBodyLimit
+
+    app.add_middleware(
+        InferenceBodyLimit,
+        driver=True,
+        default_limit=MAX_BODY_BYTES,
+        limits={"/v1/auth/login": 64 * 1024},
+        prefix_limits={"/oidc/": 64 * 1024},
+    )
+
     return app

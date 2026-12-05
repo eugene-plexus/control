@@ -45,17 +45,43 @@ design, not an index.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from . import _private_files
 
 log = logging.getLogger(__name__)
+
+_O_BINARY = getattr(os, "O_BINARY", 0)
+
+
+def open_private_append(path: Path, *, encoding: str = "utf-8", newline: str = "\n") -> TextIO:
+    """Open `path` for appending, creating it `0600` if it is new.
+
+    For the append-only log, where a replace-per-write would rewrite the
+    whole file on every entry. An existing file is also narrowed to `0600`
+    best-effort on POSIX.
+    """
+    fd = os.open(
+        path,
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_BINARY,
+        _private_files.PRIVATE_MODE,
+    )
+    try:
+        if hasattr(os, "fchmod"):
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, _private_files.PRIVATE_MODE)
+        return os.fdopen(fd, "a", encoding=encoding, newline=newline)
+    except BaseException:
+        os.close(fd)
+        raise
+
 
 LOG_FILENAME = "log.jsonl"
 SNAPSHOT_FILENAME = "snapshot.json"
@@ -188,7 +214,7 @@ class LogStore:
                     "newline is added so the next entry starts on its own line",
                     self._log_path,
                 )
-                with _private_files.open_private_append(self._log_path) as handle:
+                with open_private_append(self._log_path) as handle:
                     handle.write("\n")
                     handle.flush()
                     os.fsync(handle.fileno())
@@ -254,7 +280,7 @@ class LogStore:
         except FileNotFoundError:
             before = 0
         try:
-            with _private_files.open_private_append(self._log_path) as handle:
+            with open_private_append(self._log_path) as handle:
                 handle.write(line + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())

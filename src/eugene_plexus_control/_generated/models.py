@@ -4539,6 +4539,10 @@ class AlertWebhookView(BaseModel):
         None,
         description="The webhook's host only. The address is a secret and is never shown back.",
     )
+    allowLanWebhooks: bool | None = Field(
+        False,
+        description="When true, alert webhooks may target private RFC1918/LAN addresses\n(such as Home Assistant or ntfy on the owner's network). Loopback,\nlink-local/cloud metadata, and Eugene's own ports are always refused.\n",
+    )
 
 
 class AlertingSettings(BaseModel):
@@ -4561,6 +4565,10 @@ class AlertingUpdate(BaseModel):
         None,
         description='Absent keeps the webhook; null or empty removes it.',
         max_length=2048,
+    )
+    allowLanWebhooks: bool | None = Field(
+        None,
+        description="Optional owner opt-in allowing alert webhooks on private LAN addresses\n(default false). Absent keeps the current setting. Loopback, link-local,\ncloud metadata, and Eugene's own ports are always refused.\n",
     )
 
 
@@ -4713,6 +4721,10 @@ class SnapshotAlerting(BaseModel):
         description='The webhook address, sealed under the passphrase-derived key.',
     )
     webhookHost: str | None = None
+    allowLanWebhooks: bool | None = Field(
+        False,
+        description='Owner opt-in allowing private LAN alert webhooks (default false).',
+    )
 
 
 class SitePersonLink(BaseModel):
