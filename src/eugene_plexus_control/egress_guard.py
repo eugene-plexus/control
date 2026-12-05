@@ -293,14 +293,14 @@ def refused_reason(exc: BaseException) -> str | None:
 
 __all__ = [
     "ALLOWED",
-    "AddressRefused",
     "EUGENE_DEFAULT_PORTS",
     "GLOBAL",
-    "GuardedBackend",
-    "IPAddress",
     "LOOPBACK",
     "NETWORK",
     "NEVER",
+    "AddressRefused",
+    "GuardedBackend",
+    "IPAddress",
     "Resolver",
     "check_addresses",
     "classify",
