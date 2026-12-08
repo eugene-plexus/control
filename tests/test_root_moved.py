@@ -302,9 +302,15 @@ def test_one_slow_machine_does_not_hold_up_the_others(active_client: TestClient)
     from eugene_plexus_control import trust
 
     app: Any = active_client.app
+    app.state.nodes_client = _Pushes()
     for name, ip in (("slow", "192.0.2.21"), ("quick", "192.0.2.22")):
         _keys, joined = enroll(active_client, name, url=f"http://{ip}:8079")
         assert joined.status_code == 201, joined.text
+    # Each enrollment pushes the new bundle in the background, and a push
+    # reads the node client when it starts. Wait for those pushes to finish
+    # first (while the client answers at once), or one starts after the client
+    # below is in and its POST counts as part of the push under test (control#17).
+    active_client.portal.call(app.state.trust.wait)
 
     class _Client(_Pushes):
         async def post_json(
